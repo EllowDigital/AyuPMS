@@ -21,15 +21,15 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QEvent, QFile, QIODevice, QLockFile, QPropertyAnimation, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImageReader, QPainter, QPalette, QPen, QPixmap, QTextCharFormat, QTextDocument
+from PySide6.QtCore import QDate, QEvent, QFile, QIODevice, QLockFile, QMarginsF, QPropertyAnimation, QRectF, QSize, QSizeF, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImageReader, QKeySequence, QPageLayout, QPageSize, QPainter, QPalette, QPen, QPixmap, QShortcut, QTextCharFormat, QTextDocument
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QApplication, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QMessageBox, QPushButton,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -341,10 +341,7 @@ class Shell(QMainWindow):
         self.section_picker.activated.connect(lambda _: self.navigate(self.section_picker.currentText()))
         self.top_actions.addWidget(self.section_picker, 1)
         content.addWidget(self.topbar)
-        self.page_scroll = QScrollArea()
-        self.page_scroll.setWidgetResizable(True)
-        self.page_scroll.setWidget(self.stack)
-        content.addWidget(self.page_scroll, 1)
+        content.addWidget(self.stack, 1)
         self.pages = {}
         self.adapt_navigation()
 
@@ -578,6 +575,8 @@ MODULES = {
         Field("daily_time", "Daily reminder time", "time"), day("refill", "Refill reminder date", False)),
         "title dose frequency status refill", "start DESC, id DESC"),
     "vaccinations": record("Vaccinations", (title_field("Vaccine"), day(), Field("dose", "Dose"), day("next_due", "Next due date", False), NOTES), "title day dose next_due"),
+    "prescriptions": record("Prescriptions", (Field("title", "Record title", required=True, default="Prescription record"),
+        day("day", "Record date"), Field("doctor", "Prescriber, if recorded"), NOTES), "day title doctor"),
     "health_measurements": record("Measurements", (choice("title", "Measurement", "Blood pressure|Weight|Height|Temperature|Blood sugar|Other"),
         Field("detail", "Other measurement name"), day(), Field("value", "Value", "number", True),
         Field("diastolic", "Diastolic (blood pressure)", "number"), Field("unit", "Unit", required=True), NOTES), "title day value diastolic unit"),
@@ -596,7 +595,9 @@ MODULES = {
     "expenses": record("Expenses", (title_field("Description"), choice("category", "Category", "Medicine|Doctor consultation|Laboratory|Other medical|Household|Personal"),
         day(), Field("amount", "Amount", "money", True), Field("payment", "Payment method"), NOTES), "title category day amount payment"),
 }
-HEALTH = ("medical_history", "health_conditions", "allergies", "doctor_visits", "medicines", "vaccinations", "health_measurements", "appointments", "medical_notes")
+HEALTH = ("medical_history", "health_conditions", "allergies", "doctor_visits", "medicines", "prescriptions", "vaccinations", "health_measurements", "appointments", "medical_notes")
+MEDICINE_LINE = (("name", "Medicine"), ("strength", "Strength or form"), ("dose", "Dose"),
+                 ("frequency", "Frequency"), ("duration", "Duration"), ("quantity", "Quantity"), ("directions", "Directions"))
 RECORDS = ("documents", "personal_notes", "emergency_contacts", "important_dates", "expenses")
 
 
@@ -611,7 +612,7 @@ class FieldError(ValueError):
 
 
 class Database:
-    VERSION = 1
+    VERSION = 2
 
     def __init__(self, storage):
         self.storage = storage
@@ -632,6 +633,9 @@ class Database:
         if version == self.VERSION:
             self.check_schema(self.conn)
             return
+        if version == 1:
+            self.upgrade_v1(self.conn)
+            return
         if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             raise ValueError("Unrecognized database. It has been preserved.")
         with self.conn:
@@ -640,6 +644,8 @@ class Database:
             self.conn.execute("CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             self.conn.execute("CREATE TABLE audit_logs(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, action TEXT NOT NULL, entity TEXT NOT NULL, record_id INTEGER)")
             for table, spec in MODULES.items():
+                if table == "prescriptions":
+                    continue
                 columns = ["id INTEGER PRIMARY KEY AUTOINCREMENT", "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"]
                 if table == "family_members":
                     columns.extend(("uid TEXT NOT NULL UNIQUE", "archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1))"))
@@ -658,21 +664,50 @@ class Database:
             self.conn.execute("CREATE INDEX idx_family_name ON family_members(name COLLATE NOCASE)")
             self.conn.execute("CREATE TABLE medicine_history(id INTEGER PRIMARY KEY, medicine_id INTEGER REFERENCES medicines(id) ON DELETE SET NULL, member_id INTEGER NOT NULL REFERENCES family_members(id), at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, action TEXT NOT NULL, snapshot TEXT NOT NULL)")
             self.conn.execute("CREATE TABLE reminders(event_key TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES family_members(id), shown_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            self.add_prescription_tables(self.conn)
             self.conn.execute(f"PRAGMA user_version={self.VERSION}")
 
+    @staticmethod
+    def add_prescription_tables(conn):
+        conn.execute("""CREATE TABLE prescriptions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            member_id INTEGER NOT NULL REFERENCES family_members(id) ON DELETE RESTRICT,
+            title TEXT NOT NULL CHECK(length(trim(title))>0), day TEXT NOT NULL,
+            doctor TEXT NOT NULL, notes TEXT NOT NULL)""")
+        conn.execute("CREATE INDEX idx_prescriptions_member ON prescriptions(member_id, day)")
+        conn.execute("""CREATE TABLE prescription_items(
+            prescription_id INTEGER NOT NULL REFERENCES prescriptions(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position>=0), name TEXT NOT NULL CHECK(length(trim(name))>0),
+            strength TEXT NOT NULL, dose TEXT NOT NULL, frequency TEXT NOT NULL, duration TEXT NOT NULL,
+            quantity TEXT NOT NULL, directions TEXT NOT NULL, PRIMARY KEY(prescription_id,position))""")
+
     @classmethod
-    def check_schema(cls, conn):
-        if conn.execute("PRAGMA user_version").fetchone()[0] != cls.VERSION:
+    def upgrade_v1(cls, conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cls.check_schema(conn, 1)
+            cls.add_prescription_tables(conn)
+            conn.execute("PRAGMA user_version=2")
+            cls.check_schema(conn)
+
+    @classmethod
+    def check_schema(cls, conn, version=None):
+        version = cls.VERSION if version is None else version
+        if conn.execute("PRAGMA user_version").fetchone()[0] != version:
             raise ValueError("The household database version is unsupported.")
         required = {**{t: {"id", "created_at", *(f.key for f in spec.fields)} for t, spec in MODULES.items()},
                     "security_settings": {"id","iterations","salt","password_hash","recovery_salt","recovery_hash"},
                     "audit_logs": {"id","at","action","entity","record_id"}, "app_settings": {"key","value"},
                     "medicine_history": {"id","medicine_id","member_id","at","action","snapshot"}, "reminders": {"event_key","member_id","shown_at"}}
         required["family_members"].update(("uid", "archived"))
+        if version == 1:
+            del required["prescriptions"]
+        else:
+            required["prescription_items"] = {"prescription_id","position",*(k for k,_ in MEDICINE_LINE)}
         for table, fields in required.items():
             if not fields.issubset({r[1] for r in conn.execute(f"PRAGMA table_info({table})")}):
                 raise ValueError(f"The household database is missing required fields in {table}.")
-        if not Security(conn).configured() and any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in MODULES):
+        if not Security(conn).configured() and any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in MODULES if t in required):
             raise ValueError("Existing records lack a valid security configuration. Restore a verified backup.")
 
     def setting(self, key, default=""):
@@ -691,7 +726,10 @@ class Database:
         if table == "family_members":
             result = self.conn.execute("SELECT * FROM family_members WHERE archived=? ORDER BY name COLLATE NOCASE,id", (int(archived),))
         else:
-            query = f"SELECT r.*,m.name AS member_name FROM {table} r JOIN family_members m ON m.id=r.member_id"
+            extra = ""
+            if table == "prescriptions" and search.strip():
+                extra = ", (SELECT group_concat(i.name, ' ') FROM prescription_items i WHERE i.prescription_id=r.id) AS medicine_names"
+            query = f"SELECT r.*,m.name AS member_name{extra} FROM {table} r JOIN family_members m ON m.id=r.member_id"
             order = ", ".join("r." + part.strip() for part in spec.order.split(","))
             if member is None:
                 result = self.conn.execute(f"{query} WHERE m.archived=0 ORDER BY {order}")
@@ -708,7 +746,11 @@ class Database:
             raise ValueError("Record no longer exists.")
         return dict(row)
 
-    def save(self, table, values, ident=None):
+    def prescription_lines(self, ident):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT name,strength,dose,frequency,duration,quantity,directions FROM prescription_items WHERE prescription_id=? ORDER BY position", (ident,))]
+
+    def save(self, table, values, ident=None, *, medicine_lines=None):
         spec = MODULES[table]
         data = {}
         for f in spec.fields:
@@ -750,6 +792,17 @@ class Database:
             raise FieldError("diastolic", "Enter both blood pressure values. Use Value for systolic.")
         if table == "health_measurements" and data["title"] == "Other" and not data["detail"]:
             raise FieldError("detail", "Enter the name of the other measurement.")
+        if table == "prescriptions":
+            if not medicine_lines:
+                raise ValueError("Add at least one medicine to the prescription record.")
+            lines = []
+            for position, item in enumerate(medicine_lines, 1):
+                line = tuple(str(item.get(k) or "").strip() for k,_ in MEDICINE_LINE)
+                if not line[0]:
+                    raise ValueError(f"Enter the medicine name for item {position}.")
+                if any(len(v) > (40000 if k == "directions" else 500) for (k,_),v in zip(MEDICINE_LINE,line)):
+                    raise ValueError(f"Medicine {position} has a field that is too long.")
+                lines.append(line)
         with self.conn:
             action = "Updated" if ident is not None else "Added"
             if ident is None:
@@ -765,6 +818,11 @@ class Database:
             self.audit(action, table, ident)
             if table == "medicines":
                 self.medicine_snapshot(ident, action)
+            elif table == "prescriptions":
+                self.conn.execute("DELETE FROM prescription_items WHERE prescription_id=?", (ident,))
+                self.conn.executemany("""INSERT INTO prescription_items
+                    (prescription_id,position,name,strength,dose,frequency,duration,quantity,directions)
+                    VALUES (?,?,?,?,?,?,?,?,?)""", [(ident, i, *line) for i,line in enumerate(lines)])
         return ident
 
     def medicine_snapshot(self, ident, action):
@@ -867,6 +925,7 @@ class FileEntry(QWidget):
     def clear(self):
         self.stored, self.source = "", None
         self.caption.setText("No file selected")
+        self.caption.setToolTip("")
         self.update_photo()
 
     def browse(self):
@@ -881,14 +940,161 @@ class FileEntry(QWidget):
                 self.update_photo()
 
 
+class PrescriptionLines(QFrame):
+    def __init__(self, db, member_picker, ident=None):
+        super().__init__()
+        self.setObjectName("panel")
+        self.db, self.member_picker = db, member_picker
+        self.items = db.prescription_lines(ident) if ident is not None else []
+        box = QVBoxLayout(self)
+        box.addWidget(label("Medicines on this record", "section"))
+        self.table = make_table()
+        self.table.setAccessibleName("Medicines on this prescription")
+        self.table.setMinimumHeight(125)
+        box.addWidget(self.table)
+        actions = AdaptiveGrid(((0,2),(540,4)))
+        box.addWidget(actions)
+        self.add_btn = button("Add medicine", lambda: self.line_dialog(), True)
+        self.saved_btn = button("Use saved medicines", self.choose_saved)
+        self.edit_btn = button("Edit medicine", lambda: self.line_dialog(self.table.currentRow()))
+        self.remove_btn = button("Remove", self.remove_line)
+        for item in (self.add_btn,self.saved_btn,self.edit_btn,self.remove_btn):
+            actions.add(item)
+        self.table.itemDoubleClicked.connect(lambda item: self.line_dialog(item.row()))
+        self.table.itemSelectionChanged.connect(self.controls)
+        self.member_picker.currentIndexChanged.connect(self.controls)
+        self.redraw()
+
+    def controls(self):
+        selected = bool(self.table.selectedItems())
+        self.edit_btn.setEnabled(selected)
+        self.remove_btn.setEnabled(selected)
+        member_selected = self.member_picker.currentData() is not None
+        self.add_btn.setEnabled(member_selected)
+        self.saved_btn.setEnabled(member_selected)
+        self.member_picker.setEnabled(not self.items)
+        self.member_picker.setToolTip("Remove all medicines before changing family member." if self.items else "")
+
+    def redraw(self, select=None):
+        fill_table(self.table, [caption for _,caption in MEDICINE_LINE],
+                   [[item.get(key,"") for key,_ in MEDICINE_LINE] for item in self.items])
+        if self.items and select is not None:
+            self.table.selectRow(min(select,len(self.items)-1))
+        self.controls()
+
+    def line_dialog(self, index=None):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add medicine" if index is None else "Edit medicine")
+        fit_window(dialog, 490, 480)
+        box = QVBoxLayout(dialog)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = QFormLayout(content)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        initial = {} if index is None else self.items[index]
+        fields = {}
+        for key,caption in MEDICINE_LINE:
+            if key == "directions":
+                edit = QTextEdit()
+                edit.setPlainText(initial.get(key,""))
+            else:
+                edit = QLineEdit(initial.get(key,""))
+                edit.setMaxLength(500)
+            edit.setAccessibleName(caption)
+            fields[key] = edit
+            form.addRow(caption + (" *" if key == "name" else ""), edit)
+        scroll.setWidget(content)
+        box.addWidget(scroll,1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setObjectName("primary")
+        save.setEnabled(bool(fields["name"].text().strip()))
+        fields["name"].textChanged.connect(lambda value: save.setEnabled(bool(value.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        fields["name"].setFocus()
+        if dialog.exec():
+            item = {k:(v.toPlainText() if k=="directions" else v.text()).strip() for k,v in fields.items()}
+            if index is None:
+                index = len(self.items)
+                self.items.append(item)
+            else:
+                self.items[index] = item
+            self.redraw(index)
+
+    def choose_saved(self):
+        member = self.member_picker.currentData()
+        if member is None:
+            return
+        rows = self.db.rows("medicines", member)
+        if not rows:
+            QMessageBox.information(self, "Saved medicines", "This member has no saved medicines. Use Add medicine to enter one.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Choose saved medicines")
+        fit_window(dialog, 510, 450)
+        box = QVBoxLayout(dialog)
+        box.addWidget(label(self.member_picker.currentText(),"section"))
+        all_items = QCheckBox("Select all medicines")
+        box.addWidget(all_items)
+        choices = QListWidget()
+        for row in rows:
+            item = QListWidgetItem(" · ".join(v for v in (row["title"], row["dose"], row["frequency"], row["status"]) if v))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            choices.addItem(item)
+        box.addWidget(choices,1)
+        def select_all(checked):
+            choices.blockSignals(True)
+            for i in range(choices.count()):
+                choices.item(i).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            choices.blockSignals(False)
+            selection_changed()
+        all_items.clicked.connect(select_all)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("Add selected")
+        ok.setEnabled(False)
+        def selection_changed():
+            count = sum(choices.item(i).checkState()==Qt.CheckState.Checked for i in range(choices.count()))
+            ok.setEnabled(count > 0)
+            all_items.setChecked(count==choices.count())
+        choices.itemChanged.connect(selection_changed)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        if dialog.exec():
+            first = len(self.items)
+            for i, row in enumerate(rows):
+                if choices.item(i).checkState() == Qt.CheckState.Checked:
+                    self.items.append(self.from_saved(row))
+            self.redraw(first)
+
+    @staticmethod
+    def from_saved(row):
+        return {"name":row["title"], "dose":row["dose"], "frequency":row["frequency"],
+                "duration":f"{row['start']} to {row['end']}" if row["end"] else "", "directions":row["instructions"]}
+
+    def remove_line(self):
+        index = self.table.currentRow()
+        if index >= 0:
+            self.items.pop(index)
+            self.redraw(index)
+
+
 class Editor(QDialog):
     def __init__(self, db, table, row=None, member=None, parent=None):
         super().__init__(parent)
         self.db, self.table, self.row = db, table, row or {}
         caption = ("Edit family member" if row else "Add family member") if table == "family_members" else (
             ("Edit record" if row else "Add record") + " · " + MODULES[table].title)
+        if table == "prescriptions":
+            caption = "Edit prescription record" if row else "New prescription record"
         self.setWindowTitle(caption)
-        fit_window(self, 750, min(770, 240 + len(MODULES[table].fields) * 52))
+        fit_window(self, 750, 760 if table=="prescriptions" else min(770, 240 + len(MODULES[table].fields) * 52))
         box = QVBoxLayout(self)
         box.setContentsMargins(16, 14, 16, 12)
         box.setSpacing(10)
@@ -967,6 +1173,9 @@ class Editor(QDialog):
                 field_layout.addWidget(w)
                 grid.add(group, full=f.kind in ("photo","document","memo") or key == "emergency")
             groups.addWidget(card)
+        if table == "prescriptions":
+            self.lines = PrescriptionLines(db, self.widgets["member_id"], self.row.get("id"))
+            groups.addWidget(self.lines)
         groups.addStretch()
         self.scroll.setWidget(host)
         box.addWidget(self.scroll, 1)
@@ -983,6 +1192,7 @@ class Editor(QDialog):
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         footer.addWidget(buttons)
+        QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save)
         self.widgets[next(iter(fields))].setFocus()
 
     def save(self):
@@ -1013,7 +1223,8 @@ class Editor(QDialog):
                 else:
                     value = w.text()
                 data[f.key] = value
-            self.saved_id = self.db.save(self.table, data, self.row.get("id"))
+            self.saved_id = self.db.save(self.table, data, self.row.get("id"),
+                                         medicine_lines=self.lines.items if self.table=="prescriptions" else None)
             for field in ("photo", "file"):
                 if self.row.get(field) and self.row[field] != data.get(field):
                     self.db.discard_unused_attachment(self.row[field])
@@ -1039,6 +1250,8 @@ def make_table():
     grid.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     grid.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
     grid.setAlternatingRowColors(True)
+    grid.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
+    grid.setVerticalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
     grid.setShowGrid(False)
     grid.verticalHeader().hide()
     grid.verticalHeader().setDefaultSectionSize(32)
@@ -1064,14 +1277,34 @@ class Page(QWidget):
     def __init__(self, window, title, subtitle=""):
         super().__init__()
         self.setObjectName("page")
-        self.window, self.db = window, window.db
-        self.box = QVBoxLayout(self)
+        self.main_window, self.db = window, window.db
+        if title in ("My Family", "Health Center", "My Records"):
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0,0,0,0)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            body = QWidget()
+            body.setObjectName("page")
+            scroll.setWidget(body)
+            outer.addWidget(scroll)
+        else:
+            body = self
+        self.box = QVBoxLayout(body)
         self.box.setContentsMargins(22, 18, 22, 16)
         self.box.setSpacing(10)
         self.header = action_bar(self.box)
         self.header.addWidget(label(title, "heading"), 1)
         if subtitle:
             self.box.addWidget(label(subtitle, "muted"))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.width() < 650:
+            self.box.setContentsMargins(12, 10, 12, 10)
+            self.box.setSpacing(7)
+        else:
+            self.box.setContentsMargins(22, 18, 22, 16)
+            self.box.setSpacing(10)
 
 
 def action_bar(layout):
@@ -1180,8 +1413,9 @@ class FamilyPage(Page):
             for section in ("Health Center", "My Records"):
                 def visit(name=section):
                     dialog.accept()
-                    self.window.open_member_section(name, ident)
+                    self.main_window.open_member_section(name, ident)
                 box.addWidget(button(section, visit))
+        box.addWidget(button("Reports & exports", lambda: ReportsDialog(self.db,ident,dialog).exec()))
         box.addWidget(button("Close", dialog.reject))
         dialog.exec()
 
@@ -1258,12 +1492,14 @@ class RecordPage(Page):
         row = action_bar(self.box)
         self.module = QComboBox()
         self.module.setAccessibleName("Record type")
+        self.module.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.module.setMinimumContentsLength(8)
         for table in tables:
             self.module.addItem(MODULES[table].title, table)
         self.members = QComboBox()
         self.members.setAccessibleName("Filter by family member")
         self.members.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.members.setMinimumContentsLength(12)
+        self.members.setMinimumContentsLength(8)
         row.addWidget(self.module, 1)
         row.addWidget(self.members, 1)
         self.add_btn = button("Add record", self.add, True)
@@ -1281,17 +1517,18 @@ class RecordPage(Page):
         self.box.addWidget(self.grid, 1)
         self.status = label("", "muted")
         self.box.addWidget(self.status)
-        self.actions = AdaptiveGrid(((0,2), (330,3), (470,4), (680,6)))
-        self.box.addWidget(self.actions)
+        self.record_actions = AdaptiveGrid(((0,2), (385,3), (520,4), (740,6)))
+        self.box.addWidget(self.record_actions)
         self.view_btn = button("View", self.view)
         self.edit_btn = button("Edit", self.edit)
         self.delete_btn = button("Delete…", self.remove)
         self.extra = button("", self.extra_action)
         self.open_btn = button("Open file", self.open_file)
         for w in (self.view_btn, self.edit_btn, self.delete_btn, self.extra, self.open_btn):
-            self.actions.add(w)
-        if name == "My Records":
-            self.actions.add(button("Reports & exports", lambda: ReportsDialog(self.db, self.members.currentData(), self).exec()))
+            self.record_actions.add(w)
+        self.new_rx_btn = button("New prescription", self.new_prescription)
+        self.record_actions.add(self.new_rx_btn)
+        self.record_actions.add(button("Reports & exports", lambda: ReportsDialog(self.db, self.members.currentData(), self).exec()))
         self.module.currentIndexChanged.connect(self.change_module)
         self.members.currentIndexChanged.connect(self.reload)
         self.search.textChanged.connect(self.reload)
@@ -1338,6 +1575,8 @@ class RecordPage(Page):
         cols = ("member_name", *MODULES[self.table].columns)
         fill_table(self.grid, [column_title(self.table, col) for col in cols], [[r[col] for col in cols] for r in self.items])
         self.add_btn.setEnabled(self.members.count() > 1)
+        self.add_btn.setText("New prescription" if self.table=="prescriptions" else "Add medicine" if self.table=="medicines" else "Add record")
+        self.view_btn.setText("Preview PDF" if self.table=="prescriptions" else "View")
         info = f"{len(self.items)} records" if self.items else ("Add a member in My Family to create a record." if self.members.count() <= 1 else "No matching records.")
         if self.table == "expenses" and self.items:
             today = date.today().isoformat()
@@ -1345,10 +1584,12 @@ class RecordPage(Page):
             info += f"   •   This month {month:,.2f}   •   This year {year:,.2f}"
         self.status.setText(info)
         self.open_btn.setVisible(self.table == "documents")
-        extras = {"documents":"Preview", "health_measurements":"Chart", "appointments":"Calendar", "important_dates":"Calendar", "medicines":"Change history"}
+        self.new_rx_btn.setVisible(self.table == "medicines")
+        self.new_rx_btn.setEnabled(self.members.count() > 1)
+        extras = {"documents":"Preview", "health_measurements":"Chart", "appointments":"Calendar", "important_dates":"Calendar", "medicines":"Change history", "prescriptions":"Export PDF"}
         self.extra.setVisible(self.table in extras)
         self.extra.setText(extras.get(self.table, ""))
-        self.actions.reflow(True)
+        self.record_actions.reflow(True)
         self.selection()
 
     def selection(self):
@@ -1359,6 +1600,23 @@ class RecordPage(Page):
 
     def current(self):
         return self.items[self.grid.currentRow()]
+
+    def new_prescription(self):
+        medicine = self.current() if self.grid.selectedItems() else None
+        member = medicine["member_id"] if medicine else self.members.currentData()
+        editor = Editor(self.db, "prescriptions", member=member, parent=self)
+        if medicine:
+            editor.lines.items.append(PrescriptionLines.from_saved(medicine))
+            editor.lines.redraw(0)
+        if editor.exec():
+            self.module.setCurrentIndex(self.module.findData("prescriptions"))
+            self.members.setCurrentIndex(self.members.findData(editor.widgets["member_id"].currentData()))
+            self.search.clear()
+            self.reload()
+            for i, row in enumerate(self.items):
+                if row["id"] == editor.saved_id:
+                    self.grid.selectRow(i)
+                    break
 
     def add(self):
         if Editor(self.db, self.table, member=self.members.currentData(), parent=self).exec():
@@ -1378,6 +1636,11 @@ class RecordPage(Page):
 
     def view(self):
         row = self.current()
+        if self.table == "prescriptions":
+            with tempfile.TemporaryDirectory(dir=self.db.storage.exports) as tmp:
+                path = Reports(self.db).prescription_pdf(row["id"], Path(tmp))
+                preview(self,path,row["title"])
+            return
         pairs = [(f.title, row["member_name"] if f.kind == "member" else row[f.key]) for f in MODULES[self.table].fields if f.kind != "document"]
         display_details(self, MODULES[self.table].title, pairs)
 
@@ -1388,6 +1651,10 @@ class RecordPage(Page):
         row = self.current()
         if self.table == "documents":
             preview(self, self.db.storage.attachment(row["file"]), row["title"])
+        elif self.table == "prescriptions":
+            path = Reports(self.db).prescription_pdf(row["id"])
+            self.status.setText(f"Saved {path.name} in the exports folder.")
+            preview(self,path,row["title"])
         elif self.table == "medicines":
             entries = self.db.conn.execute("SELECT at,action,snapshot FROM medicine_history WHERE medicine_id=? ORDER BY id DESC", (row["id"],))
             pairs = []
@@ -1579,6 +1846,7 @@ def preview(parent, path, title):
 class Dashboard(Page):
     def __init__(self, window):
         super().__init__(window, "Dashboard", TAGLINE)
+        self.header.addWidget(button("Reports", lambda: ReportsDialog(self.db,self.family.currentData(),self).exec()))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self.body = QWidget()
@@ -1609,7 +1877,7 @@ class Dashboard(Page):
         heads = action_bar(self.layout_body)
         heads.addWidget(label("Family overview", "section"))
         heads.addStretch()
-        heads.addWidget(button("My Family", lambda: self.window.navigate("My Family")))
+        heads.addWidget(button("My Family", lambda: self.main_window.navigate("My Family")))
         self.family = QComboBox()
         self.family.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         picker = action_bar(self.layout_body)
@@ -1632,7 +1900,7 @@ class Dashboard(Page):
         self.layout_body.addStretch()
 
     def open_profile(self):
-        self.window.pages["My Family"].profile(self.family.currentData())
+        self.main_window.pages["My Family"].profile(self.family.currentData())
 
     def refresh(self):
         member = self.family.currentData()
@@ -1744,8 +2012,15 @@ class Backups:
         snap_path = folder / "ayupms.db"
         with closing(sqlite3.connect(snap_path)) as snap:
             snap.execute("PRAGMA trusted_schema=OFF")
-            if self.schema(snap) != self.schema(self.db.conn):
+            expected = self.schema(self.db.conn)
+            version = snap.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                current_only = {"prescriptions", "idx_prescriptions_member", "prescription_items"}
+                expected = {k:v for k,v in expected.items() if k not in current_only}
+            if self.schema(snap) != expected:
                 raise ValueError("The backup schema does not match this version of AyuPMS.")
+            if version == 1:
+                Database.upgrade_v1(snap)
             Database.check_schema(snap)
             if snap.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or snap.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("The backup database is damaged.")
@@ -1783,6 +2058,7 @@ REPORTS = {
     "Individual health summary": HEALTH,
     "Medical history": ("health_conditions","allergies","medical_history","doctor_visits","medical_notes","health_measurements"),
     "Medicine list": ("medicines",),
+    "Prescription history": ("prescriptions",),
     "Vaccination history": ("vaccinations",),
     "Appointment history": ("appointments",),
     "Medical document index": ("documents",),
@@ -1790,6 +2066,98 @@ REPORTS = {
     "Household expenses": ("expenses",),
     "Family information": ("family_members","emergency_contacts","personal_notes","important_dates"),
 }
+
+
+def pdf_text(value):
+    return html.escape(str(value)).replace("\n","<br>")
+
+
+def write_pdf(path, title, subtitle, body, medicine_table=None):
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(path))
+    printer.setResolution(144)
+    printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+    printer.setPageMargins(QMarginsF(16,12,16,12), QPageLayout.Unit.Millimeter)
+    printer.setDocName(title)
+    printer.setCreator(NAME)
+    rect = printer.pageLayout().paintRectPixels(printer.resolution())
+    width, height = rect.width(), rect.height()
+    header, footer = 83, 55
+    body_height = height-header-footer
+    stylesheet = """
+        h1 {font-size:21pt;color:#183e30;margin:4pt 0 3pt;}
+        h2 {font-size:13pt;color:#155c45;margin:11pt 0 3pt;}
+        h3 {font-size:11pt;color:#204a39;margin:8pt 0 2pt;}
+        p {font-size:10pt;color:#233d31;margin:2pt 0;}
+        p.meta {color:#466253;margin:0 0 8pt;} b {color:#234735;}
+    """
+    def document(extra=""):
+        doc = QTextDocument()
+        doc.documentLayout().setPaintDevice(printer)
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(QFont("Segoe UI", 10))
+        doc.setDefaultStyleSheet(stylesheet)
+        doc.setHtml(f"<h1>{pdf_text(title)}</h1><p class='meta'>{pdf_text(subtitle)}</p>{body}{extra}")
+        doc.setPageSize(QSizeF(width,body_height))
+        return doc
+
+    if medicine_table is None:
+        documents = [document()]
+    else:
+        # Fit complete medicine rows before printing so directions stay with the
+        # medicine. A single exceptionally long entry can occupy several pages.
+        table_head, rows, notes = medicine_table
+        documents, pending = [], []
+        for row in rows:
+            trial = document(table_head + "".join([*pending,row]) + "</tbody></table>")
+            if pending and trial.pageCount()>1:
+                documents.append(document(table_head + "".join(pending) + "</tbody></table>"))
+                pending = []
+            pending.append(row)
+        final_table = table_head + "".join(pending) + "</tbody></table>"
+        last = document(final_table)
+        if notes:
+            combined = document(final_table + notes)
+            if combined.pageCount() > last.pageCount():
+                documents.append(last)
+                last = document(notes)
+            else:
+                last = combined
+        documents.append(last)
+    pages = [(doc,i) for doc in documents for i in range(doc.pageCount())]
+    count = len(pages)
+    painter = QPainter()
+    if not painter.begin(printer):
+        raise OSError("Unable to create the PDF.")
+    try:
+        for page,(doc,local_page) in enumerate(pages):
+            if page and not printer.newPage():
+                raise OSError("Unable to write the next PDF page.")
+            painter.setPen(QColor("#155c45"))
+            painter.setFont(QFont("Segoe UI",15,QFont.Weight.Bold))
+            painter.drawText(QRectF(0,0,width,52),Qt.AlignmentFlag.AlignVCenter,NAME)
+            painter.setFont(QFont("Segoe UI",9))
+            painter.drawText(QRectF(0,0,width,52),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,
+                             "Exported " + date.today().isoformat())
+            painter.setPen(QColor("#bdd4c6"))
+            painter.drawLine(0,60,width,60)
+            painter.save()
+            painter.translate(0,header-local_page*body_height)
+            page_rect = QRectF(0,local_page*body_height,width,body_height)
+            painter.setClipRect(page_rect)
+            doc.drawContents(painter,page_rect)
+            painter.restore()
+            painter.setPen(QColor("#bdd4c6"))
+            painter.drawLine(0,height-footer+8,width,height-footer+8)
+            painter.setPen(QColor("#405c4c"))
+            foot = QRectF(0,height-footer+12,width,footer-12)
+            painter.drawText(foot,Qt.AlignmentFlag.AlignVCenter,"Personal & family records")
+            painter.drawText(foot,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,f"Page {page+1} of {count}")
+    finally:
+        painter.end()
+    if not path.is_file() or path.stat().st_size==0:
+        raise OSError("The PDF could not be saved.")
 
 
 class Reports:
@@ -1804,17 +2172,55 @@ class Reports:
                     continue
                 name = r.get("member_name",r.get("name"))
                 fields = [(f.title, str(r[f.key])) for f in MODULES[table].fields if f.kind not in ("photo","member","document") and r[f.key]]
+                if table == "prescriptions":
+                    for i, item in enumerate(self.db.prescription_lines(r["id"]),1):
+                        line_fields = [(caption,item[key]) for key,caption in MEDICINE_LINE if item[key]]
+                        yield "Prescription medicines",name,r["id"],[*fields,("Item",str(i)),*line_fields]
+                    continue
                 if table == "family_members":
                     fields.insert(0, ("Member ID",r["uid"]))
                 yield MODULES[table].title, name, r["id"], fields
 
-    def export(self, report, member, fmt):
+    def prescription_pdf(self, ident, folder=None):
+        row = self.db.get("prescriptions",ident)
+        person = self.db.get("family_members",row["member_id"])
+        items = self.db.prescription_lines(ident)
+        body = [f"<h2>{pdf_text(row['title'])}</h2>",
+                f"<p><b>Family member</b> &nbsp; {pdf_text(person['name'])} &nbsp; ({pdf_text(person['uid'])})</p>",
+                f"<p><b>Record date</b> &nbsp; {pdf_text(row['day'])}</p>"]
+        if row["doctor"]:
+            body.append(f"<p><b>Recorded prescriber</b> &nbsp; {pdf_text(row['doctor'])}</p>")
+        table_head = f"<h2>Medicines ({len(items)})</h2><table width='100%' cellspacing='0' cellpadding='6'><thead><tr>"
+        for width,caption in ((28,"Medicine"),(36,"Recorded regimen"),(36,"Directions")):
+            table_head += f"<th width='{width}%' bgcolor='#dcece2' align='left'>{caption}</th>"
+        table_head += "</tr></thead><tbody>"
+        rows = []
+        for i,item in enumerate(items,1):
+            shade = "#ffffff" if i%2 else "#f2f7f4"
+            medicine = f"<b>{i}. {pdf_text(item['name'])}</b>"
+            if item["strength"]:
+                medicine += "<br>" + pdf_text(item["strength"])
+            regimen = "<br>".join(f"<b>{caption}</b> &nbsp; {pdf_text(item[key])}"
+                                  for key,caption in MEDICINE_LINE[2:-1] if item[key])
+            cells = (medicine, regimen, pdf_text(item["directions"]))
+            rows.append("<tr>" + "".join(f"<td valign='top' bgcolor='{shade}'>{v}</td>" for v in cells) + "</tr>")
+        notes = f"<h2>Record notes</h2><p>{pdf_text(row['notes'])}</p>" if row["notes"] else ""
+        folder = self.db.storage.exports if folder is None else folder
+        name = f"Prescription-{ident}-{datetime.now():%Y%m%d-%H%M%S-%f}.pdf"
+        dest = folder / name
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / name
+            write_pdf(staged,"Prescription record","Household-entered medication record", "".join(body), (table_head,rows,notes))
+            staged.rename(dest)
+        return dest
+
+    def export(self, report, member, fmt, folder=None):
         if fmt not in ("PDF","CSV"):
             raise ValueError("Choose PDF or CSV.")
         records = list(self.entries(report,member))
         if not records:
             raise ValueError("There are no matching records to export.")
-        folder = self.db.storage.exports
+        folder = self.db.storage.exports if folder is None else folder
         name = report.replace(" ", "-") + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "." + fmt.lower()
         target = folder / name
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -1830,23 +2236,13 @@ class Reports:
                         data = dict(fields)
                         writer.writerow([section,safe_cell(person),ident,*[safe_cell(data.get(h,"")) for h in headers]])
             else:
-                printer = QPrinter(QPrinter.PrinterMode.HighResolution)
-                printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
-                printer.setOutputFileName(str(staged))
-                printer.setDocName(report)
-                esc = html.escape
-                content = [f"<h1>{NAME}</h1><p>{SUBTITLE}</p><h2>{esc(report)}</h2><p>{date.today().isoformat()}</p>"]
+                content = []
                 for section,person,ident,fields in records:
-                    content.append(f"<h3>{esc(person)} &nbsp;·&nbsp; {esc(section)}</h3>")
+                    content.append(f"<h2>{pdf_text(person)} &nbsp;·&nbsp; {pdf_text(section)}</h2>")
                     for k,v in fields:
-                        content.append(f"<p><b>{esc(k)}</b> &nbsp; {esc(v).replace(chr(10),'<br>')}</p>")
-                doc = QTextDocument()
-                doc.setDefaultFont(QFont("Segoe UI",10))
-                doc.setDefaultStyleSheet("h1,h2,h3 {color:#155c45} h3 {margin-top:14px} p {margin:3px 0}")
-                doc.setHtml("".join(content))
-                doc.print_(printer)
-                if not staged.exists() or not staged.stat().st_size:
-                    raise OSError("Could not write the PDF report.")
+                        content.append(f"<p><b>{pdf_text(k)}</b> &nbsp; {pdf_text(v)}</p>")
+                scope = self.db.get("family_members",member)["name"] if member else "Whole household"
+                write_pdf(staged, report, scope, "".join(content))
             staged.rename(target)
         return target
 
@@ -1874,9 +2270,21 @@ class ReportsDialog(QDialog):
             form.addRow(caption,w)
         self.feedback = label("", "muted")
         box.addWidget(self.feedback)
-        box.addWidget(button("Export report", self.export, True))
+        actions = action_bar(box)
+        self.preview_btn = button("Preview PDF",self.preview_pdf)
+        actions.addWidget(self.preview_btn)
+        actions.addWidget(button("Export report", self.export, True))
+        self.fmt.currentTextChanged.connect(lambda value: self.preview_btn.setEnabled(value=="PDF"))
         box.addWidget(button("Open exports folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(db.storage.exports)))))
         box.addWidget(button("Close", self.accept))
+
+    def preview_pdf(self):
+        try:
+            with tempfile.TemporaryDirectory(dir=self.db.storage.exports) as tmp:
+                path = Reports(self.db).export(self.report.currentText(),self.member.currentData(),"PDF",Path(tmp))
+                preview(self,path,self.report.currentText())
+        except (OSError,ValueError,sqlite3.Error) as exc:
+            self.feedback.setText(str(exc))
 
     def export(self):
         try:
@@ -1918,7 +2326,12 @@ class SettingsPage(Page):
         data = panel()
         group = QVBoxLayout(data)
         group.addWidget(label("Household data", "section"))
-        group.addWidget(label(str(self.db.storage.root), "muted"))
+        folder = QLineEdit(str(self.db.storage.root))
+        folder.setReadOnly(True)
+        folder.setCursorPosition(0)
+        folder.setAccessibleName("Household data folder")
+        folder.setToolTip(str(self.db.storage.root))
+        group.addWidget(folder)
         for caption,func in (("Back up now",self.manual_backup),("Restore a backup…",self.restore),
                               ("Open backups folder",lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.db.storage.backups)))),
                               ("Change master password",self.password)):
@@ -1937,7 +2350,7 @@ class SettingsPage(Page):
         self.box.addWidget(self.feedback)
 
     def refresh(self):
-        self.idle.setValue(self.window.idle_minutes())
+        self.idle.setValue(self.main_window.idle_minutes())
         self.backup.setCurrentText(self.db.setting("backup","Manual only"))
         self.appearance.setCurrentText(self.db.setting("density","Comfortable"))
         self.notifications.setChecked(self.db.setting("reminders","on") == "on")
@@ -1973,7 +2386,7 @@ class SettingsPage(Page):
         result = Backups(self.db).restore(Path(selected),authorize)
         if result:
             self.feedback.setText(f"Household restored. Previous household saved as {result.name}.")
-            self.window.after_restore()
+            self.main_window.after_restore()
 
     def password(self):
         if AuthDialog(Security(self.db.conn),self.db.storage,"change",self).exec():
@@ -1990,11 +2403,18 @@ class MainWindow(Shell):
         self.last_backup_attempt = 0
         self.side.addWidget(button("Lock AyuPMS",self.lock))
         self.top_actions.addWidget(button("Lock", self.lock))
+        QShortcut(QKeySequence.StandardKey.Find, self, activated=self.focus_search)
         self.idle_timer = QTimer(self)
         self.idle_timer.timeout.connect(self.check_idle)
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self.tick)
         QApplication.instance().installEventFilter(self)
+
+    def focus_search(self):
+        page = self.stack.currentWidget()
+        if not self.locked and isinstance(page, (FamilyPage, RecordPage)):
+            page.search.setFocus()
+            page.search.selectAll()
 
     def build_pages(self):
         self.pages = {"Dashboard":Dashboard(self), "My Family":FamilyPage(self),
