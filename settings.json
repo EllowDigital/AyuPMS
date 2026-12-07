@@ -1,0 +1,6 @@
+{
+    "theme": "light",
+    "reminders_enabled": true,
+    "pdf_location": "reports/",
+    "backup_location": "backups/"
+}
